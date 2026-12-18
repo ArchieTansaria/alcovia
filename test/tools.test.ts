@@ -72,6 +72,15 @@ describe('messy records and dates', () => {
     expect(past.body.data.sessions.find((s: any) => s.session_id === 'S006')).toMatchObject({ status: 'scheduled', start: '2026-12-15T17:00:00+05:30' });
     expect(past.body.data.sessions.map((s: any) => Date.parse(s.start))).toEqual([...past.body.data.sessions].map((s: any) => Date.parse(s.start)).sort((a: number, b: number) => a - b));
   });
+  it('excludes cancelled sessions from both temporal filters regardless of timestamp', async () => {
+    const cancelled = store.data.sessions.find((s: any) => s.session_id === 'S009');
+    for (const offset of [-60_000, 60_000]) {
+      cancelled.start = new Date(store.now + offset).toISOString();
+      const status = offset < 0 ? 'past' : 'upcoming';
+      const response = await call('list_sessions', { caller_id: 'ST004', role: 'teen', args: { student_id: 'ST004', status } });
+      expect(response.body.data.sessions.some((s: any) => s.session_id === 'S009')).toBe(false);
+    }
+  });
   it('excludes an exact meta.now start from both filtered lists but keeps it unfiltered', async () => {
     const session = store.data.sessions.find((s: any) => s.session_id === 'S005');
     session.start = store.data.meta.now;
@@ -194,7 +203,7 @@ describe('request and discovery contracts', () => {
   it('validates arguments and returns JSON schemas for all tools', async () => {
     expect((await call('get_roadmap', { caller_id: 'ST001', role: 'teen', args: { student_id: 'ST001', extra: true } })).body.error.code).toBe('invalid_request');
     expect((await call('reschedule_session', { caller_id: 'P014', role: 'parent', args: { session_id: 'S005', new_datetime: '2026-02-30T12:00:00+05:30' } })).body.error.code).toBe('invalid_request');
-    for (const new_datetime of ['2026-12-28T17:30:00+25:00', '2026-12-28T17:30:00+14:30', '2026-12-28T17:30:00+05:60']) {
+    for (const new_datetime of ['2026-12-28T17:30:00+25:00', '2026-12-28T17:30:00+14:30', '2026-12-28T17:30:00+05:60', '2026-12-28T25:00+05:30', '2026-12-28T24:00+05:30', '2026-12-28T17:60+05:30', '2026-12-28T17:30:61+05:30']) {
       expect((await call('reschedule_session', { caller_id: 'P014', role: 'parent', args: { session_id: 'S005', new_datetime } })).body.error.code).toBe('invalid_request');
     }
     const tools = await request(app).get('/tools');
@@ -217,6 +226,14 @@ describe('request and discovery contracts', () => {
     expect(irrelevant.body.data.results).toEqual([]);
     const stopWordsOnly = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'how is the' } });
     expect(stopWordsOnly.body.data.results).toEqual([]);
+  });
+  it('uses the latest updated entry for duplicate FAQ questions', async () => {
+    const rescheduling = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'How do I reschedule a session?' } });
+    expect(rescheduling.body.data.results[0]).toMatchObject({ faq_id: 'F017', answer: expect.stringContaining('12 hours') });
+    expect(rescheduling.body.data.results.some((faq: any) => faq.faq_id === 'F002')).toBe(false);
+    const refund = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'What is the refund policy?' } });
+    expect(refund.body.data.results[0]).toMatchObject({ faq_id: 'F018', answer: expect.stringContaining('14 days') });
+    expect(refund.body.data.results.some((faq: any) => faq.faq_id === 'F003')).toBe(false);
   });
   it('does not mutate state or report success if action persistence fails', async () => {
     const sample = samples.find((s: any) => s.tool === 'reschedule_session');
