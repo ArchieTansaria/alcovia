@@ -7,8 +7,8 @@ import { validateCaller } from './auth.js';
 import { ToolError } from './types.js';
 
 const requestSchema = z.object({ caller_id: z.string().trim().min(1).max(100), role: z.enum(['teen', 'parent', 'coach']), args: z.unknown() }).strict();
-export async function createApp(options: { stateDir?: string } = {}) {
-  const store = await new Store(options.stateDir).init();
+export async function createApp(options: { stateDir?: string; dataDir?: string } = {}) {
+  const store = await new Store(options.stateDir, options.dataDir).init();
   const app = express(); app.use(express.json({ limit: '32kb', strict: true }));
   app.get('/tools', (_req, res) => res.json(toolNames.map(name => ({ name, description: toolRegistry[name].description, parameters: toolRegistry[name].jsonSchema }))));
   app.post('/reset', async (_req, res) => {

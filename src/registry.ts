@@ -5,7 +5,15 @@ const id = z.string().trim().min(1).max(100);
 const longText = z.string().trim().min(1).max(2000);
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.').refine(v => !Number.isNaN(Date.parse(`${v}T00:00:00Z`)) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v, 'Use a real calendar date.');
 const isoDateTimeOffset = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/, 'Use an ISO datetime with an explicit timezone offset.')
-  .refine(v => isoDate.safeParse(v.slice(0, 10)).success && !Number.isNaN(Date.parse(v)), 'Use a real calendar datetime.');
+  .refine(v => {
+    if (!isoDate.safeParse(v.slice(0, 10)).success || Number.isNaN(Date.parse(v))) return false;
+    const time = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(v);
+    if (!time || Number(time[1]) > 23 || Number(time[2]) > 59 || Number(time[3] ?? 0) > 59) return false;
+    const offset = /([+-])(\d{2}):(\d{2})$/.exec(v);
+    if (!offset) return true;
+    const hours = Number(offset[2]), minutes = Number(offset[3]);
+    return hours <= 14 && minutes <= 59 && (hours < 14 || minutes === 0);
+  }, 'Use a real calendar datetime and a valid timezone offset.');
 
 export const toolRegistry = {
   list_students: {

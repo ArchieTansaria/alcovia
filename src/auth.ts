@@ -18,9 +18,11 @@ export function accessibleStudentIds(store: Store, caller: Caller): string[] {
 }
 
 export function authorizeStudent(store: Store, caller: Caller, studentId: string) {
+  const allowedIds = accessibleStudentIds(store, caller);
+  // Return the same result for inaccessible and absent IDs to prevent enumeration.
+  if (!allowedIds.includes(studentId)) throw new ToolError('not_found', 'Student was not found.');
   const student = store.data.students.find((x: any) => x.student_id === studentId);
   if (!student) throw new ToolError('not_found', 'Student was not found.');
-  if (!accessibleStudentIds(store, caller).includes(studentId)) throw new ToolError('forbidden', 'This caller is not authorized to access that student.');
   return student;
 }
 

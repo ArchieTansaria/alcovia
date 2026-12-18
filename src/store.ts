@@ -10,8 +10,8 @@ const stateFile = path.join(stateDir, 'state.json');
 const actionFile = path.join(stateDir, 'actions_log.jsonl');
 const names = ['students', 'parents', 'coaches', 'roadmaps', 'sessions', 'progress_logs', 'faqs', 'meta'];
 
-async function originals(): Promise<State> {
-  const entries = await Promise.all(names.map(async n => [n, JSON.parse(await fs.readFile(path.join(dataDir, `${n}.json`), 'utf8'))] as const));
+async function originals(sourceDirectory = dataDir): Promise<State> {
+  const entries = await Promise.all(names.map(async n => [n, JSON.parse(await fs.readFile(path.join(sourceDirectory, `${n}.json`), 'utf8'))] as const));
   return { ...Object.fromEntries(entries), actions: [] } as State;
 }
 async function atomicWrite(file: string, contents: string) {
@@ -23,13 +23,13 @@ async function atomicWrite(file: string, contents: string) {
 export class Store {
   private state!: State;
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(private directory = stateDir) {}
+  constructor(private directory = stateDir, private sourceDirectory = dataDir) {}
   private get statePath() { return path.join(this.directory, 'state.json'); }
   private get logPath() { return path.join(this.directory, 'actions_log.jsonl'); }
   async init() {
     await fs.mkdir(this.directory, { recursive: true });
     try { this.state = JSON.parse(await fs.readFile(this.statePath, 'utf8')); }
-    catch { this.state = await originals(); await atomicWrite(this.statePath, JSON.stringify(this.state, null, 2)); }
+    catch { this.state = await originals(this.sourceDirectory); await atomicWrite(this.statePath, JSON.stringify(this.state, null, 2)); }
     try { await fs.access(this.logPath); }
     catch { await atomicWrite(this.logPath, ''); }
     return this;
@@ -38,7 +38,7 @@ export class Store {
   get now() { return Date.parse(this.state.meta.now); }
   async reset() {
     return this.serial(async () => {
-      const fresh = await originals();
+      const fresh = await originals(this.sourceDirectory);
       const priorLog = await fs.readFile(this.logPath, 'utf8').catch(() => '');
       await atomicWrite(this.logPath, '');
       try { await atomicWrite(this.statePath, JSON.stringify(fresh, null, 2)); }

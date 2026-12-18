@@ -2,9 +2,18 @@ import { authorizeStudent, accessibleStudentIds, requireRole } from './auth.js';
 import type { Caller, State, ToolName } from './types.js';
 import { ToolError } from './types.js';
 import type { Store } from './store.js';
+import { isDeepStrictEqual } from 'node:util';
 
-function uniqueById<T extends Record<string, any>>(items: T[], key: string): T[] {
-  const seen = new Set(); return items.filter(item => { if (seen.has(item[key])) return false; seen.add(item[key]); return true; });
+function logicalSessions(items: any[]) {
+  const byId = new Map<string, any>();
+  for (const item of items) {
+    const old = byId.get(item.session_id);
+    if (old && !isDeepStrictEqual(old, item)) {
+      throw new ToolError('needs_clarification', 'Conflicting records share a session ID; the session cannot be used safely.');
+    }
+    if (!old) byId.set(item.session_id, item);
+  }
+  return [...byId.values()];
 }
 function parseProgressDate(value: string): string | null {
   if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -31,6 +40,32 @@ function metaMonth(store: Store) {
   const parts = new Intl.DateTimeFormat('en', { timeZone: store.data.meta.timezone, year: 'numeric', month: '2-digit' }).formatToParts(store.now);
   return `${parts.find(p => p.type === 'year')!.value}-${parts.find(p => p.type === 'month')!.value}`;
 }
+const faqStopWords = new Set(['a', 'an', 'and', 'are', 'as', 'at', 'be', 'can', 'do', 'does', 'for', 'from', 'how', 'i', 'in', 'is', 'it', 'me', 'of', 'on', 'or', 'the', 'to', 'what', 'when', 'where', 'who', 'why', 'with']);
+function words(text: string) { return text.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []; }
+function faqScore(query: string, faq: any) {
+  const queryWords = words(query);
+  const terms = [...new Set(queryWords.filter(word => !faqStopWords.has(word)))];
+  if (!terms.length) return 0;
+  const questionWords = words(faq.question);
+  const answerWords = words(faq.answer);
+  const categoryWords = words(faq.category ?? '');
+  const qSet = new Set(questionWords), aSet = new Set(answerWords), cSet = new Set(categoryWords);
+  const qHits = terms.filter(term => qSet.has(term)).length;
+  const aHits = terms.filter(term => aSet.has(term)).length;
+  const cHits = terms.filter(term => cSet.has(term)).length;
+  let score = qHits * 5 + aHits * 2 + cHits;
+  const clean = (value: string) => words(value).filter(word => !faqStopWords.has(word)).join(' ');
+  const normalizedQuery = clean(query), normalizedQuestion = clean(faq.question);
+  if (normalizedQuery && normalizedQuery === normalizedQuestion) score += 100;
+  else if (normalizedQuery.length >= 5 && normalizedQuestion.includes(normalizedQuery)) score += 30;
+  else if (normalizedQuery.length >= 5 && normalizedQuery.includes(normalizedQuestion)) score += 20;
+  // Reward adjacent meaningful terms in a question while keeping all useful matches.
+  for (let i = 0; i < terms.length - 1; i++) {
+    const phrase = `${terms[i]} ${terms[i + 1]}`;
+    if (` ${normalizedQuestion} `.includes(` ${phrase} `)) score += 4;
+  }
+  return score;
+}
 
 async function executeToolNow(store: Store, caller: Caller, tool: ToolName, args: any): Promise<any> {
   switch (tool) {
@@ -46,10 +81,12 @@ async function executeToolNow(store: Store, caller: Caller, tool: ToolName, args
     }
     case 'list_sessions': {
       authorizeStudent(store, caller, args.student_id);
-      const sessions = uniqueById(store.data.sessions.filter((x: any) => x.student_id === args.student_id), 'session_id').filter((s: any) => {
+      const studentRows = store.data.sessions.filter((x: any) => x.student_id === args.student_id);
+      const studentSessionIds = new Set(studentRows.map((x: any) => x.session_id));
+      const sessions = logicalSessions(store.data.sessions.filter((x: any) => studentSessionIds.has(x.session_id))).filter((s: any) => s.student_id === args.student_id).filter((s: any) => {
         if (s.status === 'cancelled') return false;
-        if (args.status === 'upcoming') return s.status === 'scheduled' && Date.parse(s.start) > store.now;
-        if (args.status === 'past') return s.status === 'completed';
+        if (args.status === 'upcoming') return Date.parse(s.start) > store.now;
+        if (args.status === 'past') return Date.parse(s.start) < store.now;
         return true;
       }).sort((a: any, b: any) => Date.parse(a.start) - Date.parse(b.start));
       return { sessions: sessions.map(safeSession) };
@@ -71,21 +108,21 @@ async function executeToolNow(store: Store, caller: Caller, tool: ToolName, args
         const key = faq.question.trim().toLocaleLowerCase(); const old = latestByQuestion.get(key);
         if (!old || faq.updated_at > old.updated_at) latestByQuestion.set(key, faq);
       }
-      const tokens = args.query.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
       const results = [...latestByQuestion.values()].map(f => {
-        const q = `${f.question} ${f.answer} ${f.category}`.toLocaleLowerCase();
-        const question = f.question.toLocaleLowerCase();
-        const score = tokens.reduce((n: number, token: string) => n + (question.includes(token) ? 3 : q.includes(token) ? 1 : 0), 0);
-        return { f, score };
-      }).filter(x => x.score > 0).sort((a, b) => b.score - a.score || b.f.updated_at.localeCompare(a.f.updated_at) || a.f.faq_id.localeCompare(b.f.faq_id))
+        return { f, score: faqScore(args.query, f) };
+      }).filter(x => x.score >= 2).sort((a, b) => b.score - a.score || b.f.updated_at.localeCompare(a.f.updated_at) || a.f.faq_id.localeCompare(b.f.faq_id))
         .map(({ f }) => ({ faq_id: f.faq_id, question: f.question, answer: f.answer, updated_at: f.updated_at }));
       return { results };
     }
     case 'reschedule_session': {
       requireRole(caller, ['teen', 'parent']);
-      const matches = uniqueById(store.data.sessions.filter((x: any) => x.session_id === args.session_id), 'session_id');
-      if (matches.length !== 1) throw new ToolError('not_found', 'Session was not found.');
-      const session = matches[0]; authorizeStudent(store, caller, session.student_id);
+      const allowedIds = new Set(accessibleStudentIds(store, caller));
+      const visibleMatches = store.data.sessions.filter((x: any) => x.session_id === args.session_id && allowedIds.has(x.student_id));
+      if (!visibleMatches.length) throw new ToolError('not_found', 'Session was not found.');
+      // Once the caller has a matching authorized session, reject any conflicting
+      // copies globally instead of selecting one or mutating only part of them.
+      const session = logicalSessions(store.data.sessions.filter((x: any) => x.session_id === args.session_id))[0];
+      authorizeStudent(store, caller, session.student_id);
       const start = Date.parse(session.start), nextStart = Date.parse(args.new_datetime);
       if (session.status !== 'scheduled' || start <= store.now) throw new ToolError('needs_clarification', 'Only a future scheduled session can be rescheduled.');
       if (nextStart <= store.now) throw new ToolError('invalid_request', 'The new session time must be in the future.');
@@ -97,7 +134,9 @@ async function executeToolNow(store: Store, caller: Caller, tool: ToolName, args
       const collision = store.data.sessions.some((s: any) => s.student_id === session.student_id && s.session_id !== session.session_id && s.status === 'scheduled' && Date.parse(s.start) < nextStart + session.duration_min * 60000 && Date.parse(s.start) + s.duration_min * 60000 > nextStart);
       if (collision) throw new ToolError('needs_clarification', 'The new time conflicts with another scheduled session.');
       const next: State = structuredClone(store.data);
-      const target = next.sessions.find((x: any) => x.session_id === session.session_id); target.start = args.new_datetime;
+      const copies = next.sessions.filter((x: any) => x.session_id === session.session_id);
+      for (const target of copies) target.start = args.new_datetime;
+      const target = copies[0];
       const action = { id: `A-${String(next.actions.length + 1).padStart(4, '0')}`, type: 'reschedule_session', at: next.meta.now, month, caller_id: caller.caller_id, role: caller.role, student_id: session.student_id, session_id: session.session_id, old_datetime: session.start, new_datetime: args.new_datetime };
       await store.commit(next, action);
       return { session: safeSession(target) };
