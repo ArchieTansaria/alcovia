@@ -1,0 +1,29 @@
+import type { Caller, Role } from './types.js';
+import { ToolError } from './types.js';
+import type { Store } from './store.js';
+
+export function validateCaller(store: Store, caller: Caller) {
+  const { students, parents, coaches } = store.data;
+  const identity = caller.role === 'teen' ? students.find((x: any) => x.student_id === caller.caller_id)
+    : caller.role === 'parent' ? parents.find((x: any) => x.parent_id === caller.caller_id)
+      : coaches.find((x: any) => x.coach_id === caller.caller_id);
+  if (!identity) throw new ToolError('forbidden', 'Caller identity and role do not match a known account.');
+  return identity;
+}
+
+export function accessibleStudentIds(store: Store, caller: Caller): string[] {
+  const account = validateCaller(store, caller);
+  if (caller.role === 'teen') return [account.student_id];
+  return caller.role === 'parent' ? [...account.student_ids] : [...account.student_ids];
+}
+
+export function authorizeStudent(store: Store, caller: Caller, studentId: string) {
+  const student = store.data.students.find((x: any) => x.student_id === studentId);
+  if (!student) throw new ToolError('not_found', 'Student was not found.');
+  if (!accessibleStudentIds(store, caller).includes(studentId)) throw new ToolError('forbidden', 'This caller is not authorized to access that student.');
+  return student;
+}
+
+export function requireRole(caller: Caller, roles: Role[]) {
+  if (!roles.includes(caller.role)) throw new ToolError('forbidden', 'This action is not available to the caller’s role.');
+}
