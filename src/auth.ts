@@ -14,7 +14,12 @@ export function validateCaller(store: Store, caller: Caller) {
 export function accessibleStudentIds(store: Store, caller: Caller): string[] {
   const account = validateCaller(store, caller);
   if (caller.role === 'teen') return [account.student_id];
-  return caller.role === 'parent' ? [...account.student_ids] : [...account.student_ids];
+  if (caller.role === 'parent') {
+    return account.student_ids.filter((studentId: string) => store.data.students.some((student: any) =>
+      student.student_id === studentId && Array.isArray(student.parent_ids) && student.parent_ids.includes(caller.caller_id)));
+  }
+  return account.student_ids.filter((studentId: string) => store.data.students.some((student: any) =>
+    student.student_id === studentId && student.coach_id === caller.caller_id));
 }
 
 export function authorizeStudent(store: Store, caller: Caller, studentId: string) {

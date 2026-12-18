@@ -9,10 +9,23 @@ export const stateDir = path.resolve(process.env.STATE_DIR ?? path.join(here, '.
 const stateFile = path.join(stateDir, 'state.json');
 const actionFile = path.join(stateDir, 'actions_log.jsonl');
 const names = ['students', 'parents', 'coaches', 'roadmaps', 'sessions', 'progress_logs', 'faqs', 'meta'];
+const collectionNames = names.filter(name => name !== 'meta');
 
 async function originals(sourceDirectory = dataDir): Promise<State> {
   const entries = await Promise.all(names.map(async n => [n, JSON.parse(await fs.readFile(path.join(sourceDirectory, `${n}.json`), 'utf8'))] as const));
   return { ...Object.fromEntries(entries), actions: [] } as State;
+}
+function isRuntimeState(value: any): value is State {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (!collectionNames.every(name => Array.isArray(value[name]))) return false;
+  if (!Array.isArray(value.actions) || !value.actions.every((action: any) => action && typeof action === 'object' && !Array.isArray(action))) return false;
+  if (!value.meta || typeof value.meta !== 'object' || typeof value.meta.now !== 'string' || !Number.isFinite(Date.parse(value.meta.now)) || typeof value.meta.timezone !== 'string') return false;
+  try { new Intl.DateTimeFormat('en', { timeZone: value.meta.timezone }).format(new Date(value.meta.now)); }
+  catch { return false; }
+  return true;
+}
+function actionLogContents(actions: Record<string, any>[]) {
+  return actions.map(action => JSON.stringify(action)).join('\n') + (actions.length ? '\n' : '');
 }
 async function atomicWrite(file: string, contents: string) {
   const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
@@ -28,10 +41,16 @@ export class Store {
   private get logPath() { return path.join(this.directory, 'actions_log.jsonl'); }
   async init() {
     await fs.mkdir(this.directory, { recursive: true });
-    try { this.state = JSON.parse(await fs.readFile(this.statePath, 'utf8')); }
-    catch { this.state = await originals(this.sourceDirectory); await atomicWrite(this.statePath, JSON.stringify(this.state, null, 2)); }
-    try { await fs.access(this.logPath); }
-    catch { await atomicWrite(this.logPath, ''); }
+    try {
+      const loaded = JSON.parse(await fs.readFile(this.statePath, 'utf8'));
+      if (!isRuntimeState(loaded)) throw new Error('Invalid runtime state shape.');
+      this.state = loaded;
+    } catch {
+      this.state = await originals(this.sourceDirectory);
+      await atomicWrite(this.statePath, JSON.stringify(this.state, null, 2));
+    }
+    // State is canonical: repair an absent or stale log from the persisted actions.
+    await atomicWrite(this.logPath, actionLogContents(this.state.actions));
     return this;
   }
   get data() { return this.state; }
@@ -51,7 +70,7 @@ export class Store {
       const prev = this.state;
       const committed = structuredClone(next);
       if (action) committed.actions.push(action);
-      const logContents = committed.actions.map(x => JSON.stringify(x)).join('\n') + (committed.actions.length ? '\n' : '');
+      const logContents = actionLogContents(committed.actions);
       const priorLog = await fs.readFile(this.logPath, 'utf8').catch(() => '');
       try {
         await atomicWrite(this.logPath, logContents);
