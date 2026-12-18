@@ -37,7 +37,18 @@ describe('identity, scope, and privacy', () => {
     expect((await call('list_students', { caller_id: 'ST001', role: 'teen', args: {} })).body.data.students.map((s: any) => s.student_id)).toEqual(['ST001']);
     expect((await call('list_students', { caller_id: 'P004', role: 'parent', args: {} })).body.data.students.map((s: any) => s.student_id)).toEqual(['ST005', 'ST006']);
     expect((await call('list_students', { caller_id: 'C01', role: 'coach', args: {} })).body.data.students.map((s: any) => s.student_id)).toEqual(['ST001', 'ST002', 'ST005', 'ST008', 'ST012']);
-    expect((await call('get_roadmap', { caller_id: 'P001', role: 'parent', args: { student_id: 'ST002' } })).body.error.code).toBe('forbidden');
+    expect((await call('get_roadmap', { caller_id: 'P001', role: 'parent', args: { student_id: 'ST002' } })).body.error.code).toBe('not_found');
+  });
+  it('returns indistinguishable errors for inaccessible and nonexistent student and session IDs', async () => {
+    const inaccessibleStudent = await call('get_roadmap', { caller_id: 'P001', role: 'parent', args: { student_id: 'ST002' } });
+    const missingStudent = await call('get_roadmap', { caller_id: 'P001', role: 'parent', args: { student_id: 'ST999' } });
+    expect(inaccessibleStudent.status).toBe(missingStudent.status);
+    expect(inaccessibleStudent.body.error).toEqual(missingStudent.body.error);
+
+    const inaccessibleSession = await call('reschedule_session', { caller_id: 'P001', role: 'parent', args: { session_id: 'S005', new_datetime: '2026-12-28T17:30:00+05:30' } });
+    const missingSession = await call('reschedule_session', { caller_id: 'P001', role: 'parent', args: { session_id: 'S999', new_datetime: '2026-12-28T17:30:00+05:30' } });
+    expect(inaccessibleSession.status).toBe(missingSession.status);
+    expect(inaccessibleSession.body.error).toEqual(missingSession.body.error);
   });
   it('never returns internal notes and hides internal FAQs from families', async () => {
     const sessions = await call('list_sessions', { caller_id: 'P001', role: 'parent', args: { student_id: 'ST001' } });
@@ -50,13 +61,55 @@ describe('identity, scope, and privacy', () => {
 });
 
 describe('messy records and dates', () => {
-  it('deduplicates S057 and filters the scheduled but elapsed S006 from upcoming', async () => {
+  it('deduplicates S057 and filters sessions temporally while preserving source status', async () => {
     const upcoming = await call('list_sessions', { caller_id: 'ST012', role: 'teen', args: { student_id: 'ST012', status: 'upcoming' } });
     expect(upcoming.body.data.sessions.some((s: any) => s.session_id === 'S057')).toBe(false);
     const all = await call('list_sessions', { caller_id: 'ST012', role: 'teen', args: { student_id: 'ST012' } });
     expect(all.body.data.sessions.filter((s: any) => s.session_id === 'S057')).toHaveLength(1);
     const elapsed = await call('list_sessions', { caller_id: 'ST002', role: 'teen', args: { student_id: 'ST002', status: 'upcoming' } });
     expect(elapsed.body.data.sessions.some((s: any) => s.session_id === 'S006')).toBe(false);
+    const past = await call('list_sessions', { caller_id: 'ST002', role: 'teen', args: { student_id: 'ST002', status: 'past' } });
+    expect(past.body.data.sessions.find((s: any) => s.session_id === 'S006')).toMatchObject({ status: 'scheduled', start: '2026-12-15T17:00:00+05:30' });
+    expect(past.body.data.sessions.map((s: any) => Date.parse(s.start))).toEqual([...past.body.data.sessions].map((s: any) => Date.parse(s.start)).sort((a: number, b: number) => a - b));
+  });
+  it('excludes an exact meta.now start from both filtered lists but keeps it unfiltered', async () => {
+    const session = store.data.sessions.find((s: any) => s.session_id === 'S005');
+    session.start = store.data.meta.now;
+    const upcoming = await call('list_sessions', { caller_id: 'P014', role: 'parent', args: { student_id: 'ST014', status: 'upcoming' } });
+    const past = await call('list_sessions', { caller_id: 'P014', role: 'parent', args: { student_id: 'ST014', status: 'past' } });
+    const all = await call('list_sessions', { caller_id: 'P014', role: 'parent', args: { student_id: 'ST014' } });
+    expect(upcoming.body.data.sessions.some((s: any) => s.session_id === 'S005')).toBe(false);
+    expect(past.body.data.sessions.some((s: any) => s.session_id === 'S005')).toBe(false);
+    expect(all.body.data.sessions.some((s: any) => s.session_id === 'S005' && s.start === store.data.meta.now)).toBe(true);
+  });
+  it('updates every identical copy when rescheduling a duplicated session', async () => {
+    const original = store.data.sessions.find((s: any) => s.session_id === 'S005');
+    store.data.sessions.push(structuredClone(original));
+    const response = await call('reschedule_session', { caller_id: 'P014', role: 'parent', args: { session_id: 'S005', new_datetime: '2026-12-28T17:30:00+05:30' } });
+    expect(response.status).toBe(200);
+    const copies = store.data.sessions.filter((s: any) => s.session_id === 'S005');
+    expect(copies).toHaveLength(2);
+    expect(copies.map((s: any) => s.start)).toEqual(['2026-12-28T17:30:00+05:30', '2026-12-28T17:30:00+05:30']);
+  });
+  it('fails safely on conflicting duplicate session IDs in a modified dataset', async () => {
+    const customData = path.join(scratch, 'custom-data');
+    await fs.cp(path.resolve('data'), customData, { recursive: true });
+    const sessionsPath = path.join(customData, 'sessions.json');
+    const data = JSON.parse(await fs.readFile(sessionsPath, 'utf8'));
+    const duplicate = structuredClone(data.find((s: any) => s.session_id === 'S057'));
+    duplicate.start = '2026-12-15T18:30:00+05:30';
+    data.push(duplicate);
+    await fs.writeFile(sessionsPath, JSON.stringify(data, null, 2));
+    ({ app, store } = await createApp({ stateDir: path.join(scratch, 'custom-state'), dataDir: customData }));
+
+    const listed = await call('list_sessions', { caller_id: 'ST012', role: 'teen', args: { student_id: 'ST012' } });
+    expect(listed.status).toBe(409);
+    expect(listed.body.error.code).toBe('needs_clarification');
+    const moved = await call('reschedule_session', { caller_id: 'ST012', role: 'teen', args: { session_id: 'S057', new_datetime: '2026-12-27T17:30:00+05:30' } });
+    expect(moved.status).toBe(409);
+    expect(moved.body.error.code).toBe('needs_clarification');
+    expect(store.data.sessions.filter((s: any) => s.session_id === 'S057').map((s: any) => s.start)).toEqual(['2026-12-14T18:30:00+05:30', '2026-12-14T18:30:00+05:30', '2026-12-15T18:30:00+05:30']);
+    expect((await fs.readFile(path.join(scratch, 'custom-state', 'actions_log.jsonl'), 'utf8'))).toBe('');
   });
   it('normalizes unambiguous DD/MM/YYYY progress dates and uses inclusive bounds', async () => {
     const response = await call('get_progress', { caller_id: 'P002', role: 'parent', args: { student_id: 'ST002', from: '2026-12-01', to: '2026-12-17' } });
@@ -105,6 +158,20 @@ describe('action rules and persistence', () => {
     expect(capped.body.error.code).toBe('needs_clarification');
     expect((await fs.readFile(path.join(scratch, 'actions_log.jsonl'), 'utf8')).trim().split('\n')).toHaveLength(3);
   });
+  it('allows rescheduling at the exact 12-hour notice boundary', async () => {
+    store.data.sessions.find((s: any) => s.session_id === 'S005').start = '2026-12-22T10:00:00+05:30';
+    const response = await call('reschedule_session', { caller_id: 'P014', role: 'parent', args: { session_id: 'S005', new_datetime: '2026-12-23T18:00:00+05:30' } });
+    expect(response.status).toBe(200);
+  });
+  it('resets action IDs so the next action starts a clean sequence', async () => {
+    const sample = samples.find((s: any) => s.tool === 'escalate_to_coach');
+    expect((await call(sample.tool, sample.request)).body.data.task.task_id).toBe('T-0001');
+    await request(app).post('/reset').send({});
+    expect((await call(sample.tool, sample.request)).body.data.task.task_id).toBe('T-0001');
+    const rows = (await fs.readFile(path.join(scratch, 'actions_log.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(rows).toHaveLength(1);
+    expect(rows[0].task_id).toBe('T-0001');
+  });
   it('persists escalation and feedback records with unique IDs across calls', async () => {
     const escalation = samples.find((s: any) => s.tool === 'escalate_to_coach');
     const feedback = samples.find((s: any) => s.tool === 'log_feedback');
@@ -127,6 +194,9 @@ describe('request and discovery contracts', () => {
   it('validates arguments and returns JSON schemas for all tools', async () => {
     expect((await call('get_roadmap', { caller_id: 'ST001', role: 'teen', args: { student_id: 'ST001', extra: true } })).body.error.code).toBe('invalid_request');
     expect((await call('reschedule_session', { caller_id: 'P014', role: 'parent', args: { session_id: 'S005', new_datetime: '2026-02-30T12:00:00+05:30' } })).body.error.code).toBe('invalid_request');
+    for (const new_datetime of ['2026-12-28T17:30:00+25:00', '2026-12-28T17:30:00+14:30', '2026-12-28T17:30:00+05:60']) {
+      expect((await call('reschedule_session', { caller_id: 'P014', role: 'parent', args: { session_id: 'S005', new_datetime } })).body.error.code).toBe('invalid_request');
+    }
     const tools = await request(app).get('/tools');
     expect(tools.body).toHaveLength(8);
     expect(tools.body.every((t: any) => t.name && t.description && t.parameters.type === 'object')).toBe(true);
@@ -134,6 +204,19 @@ describe('request and discovery contracts', () => {
   it('does not log a refused action', async () => {
     await call('reschedule_session', { caller_id: 'P001', role: 'parent', args: { session_id: 'S005', new_datetime: '2026-12-28T17:30:00+05:30' } });
     expect((await fs.readFile(path.join(scratch, 'actions_log.jsonl'), 'utf8'))).toBe('');
+  });
+  it('ranks exact phrases and relevant paraphrases while keeping generic results useful', async () => {
+    const exact = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'How long is a mentor session?' } });
+    expect(exact.body.data.results[0].faq_id).toBe('F004');
+    const paraphrase = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'duration of one-on-one mentor meetings' } });
+    expect(paraphrase.body.data.results[0].faq_id).toBe('F004');
+    const generic = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'session' } });
+    expect(generic.body.data.results.length).toBeGreaterThan(1);
+    expect(generic.body.data.results.some((f: any) => f.faq_id === 'F004')).toBe(true);
+    const irrelevant = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'xylophone nebula' } });
+    expect(irrelevant.body.data.results).toEqual([]);
+    const stopWordsOnly = await call('search_faqs', { caller_id: 'ST004', role: 'teen', args: { query: 'how is the' } });
+    expect(stopWordsOnly.body.data.results).toEqual([]);
   });
   it('does not mutate state or report success if action persistence fails', async () => {
     const sample = samples.find((s: any) => s.tool === 'reschedule_session');
@@ -143,5 +226,6 @@ describe('request and discovery contracts', () => {
     expect(response.status).toBe(500);
     expect(response.body.ok).toBe(false);
     expect(store.data.sessions.find((s: any) => s.session_id === 'S005').start).not.toBe(sample.request.args.new_datetime);
+    expect(store.data.actions).toHaveLength(0);
   });
 });
