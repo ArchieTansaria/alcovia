@@ -35,8 +35,11 @@ export async function createApp(options: { stateDir?: string; dataDir?: string }
     }
   });
   app.use((error: any, _req: any, res: any, _next: any) => {
-    const code = error?.type === 'entity.parse.failed' || error?.type === 'entity.too.large' ? 'invalid_request' : 'needs_clarification';
-    res.status(code === 'invalid_request' ? 400 : 500).json({ ok: false, error: { code, message: code === 'invalid_request' ? 'Request body must be valid JSON within the size limit.' : 'The request could not be completed safely.' } });
+    const requestBodyErrors = new Set(['entity.parse.failed', 'entity.too.large', 'charset.unsupported', 'encoding.unsupported', 'request.size.invalid', 'entity.verify.failed']);
+    const code = requestBodyErrors.has(error?.type) ? 'invalid_request' : 'needs_clarification';
+    const clientStatus = Number(error?.status);
+    const status = code === 'invalid_request' ? (clientStatus >= 400 && clientStatus < 500 ? clientStatus : 400) : 500;
+    res.status(status).json({ ok: false, error: { code, message: code === 'invalid_request' ? 'Request body must be valid JSON within the size limit and supported encoding.' : 'The request could not be completed safely.' } });
   });
   return { app, store };
 }

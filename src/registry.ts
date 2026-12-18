@@ -27,7 +27,7 @@ export const toolRegistry = {
     jsonSchema: { type: 'object', properties: { student_id: { type: 'string', description: 'Student ID in the caller’s authorized scope.' } }, required: ['student_id'], additionalProperties: false }
   },
   list_sessions: {
-    description: 'List family-safe session details for an authorized student. Use status=upcoming for future scheduled sessions or status=past for completed sessions. Internal staff notes are never returned.',
+    description: 'List family-safe session details for an authorized student. Use status=upcoming for non-cancelled sessions starting after meta.now, or status=past for non-cancelled sessions starting before meta.now. Sessions exactly at meta.now appear in neither filtered list. The service preserves the source status, even when it conflicts with the timestamp. Internal staff notes are never returned.',
     schema: z.object({ student_id: id, status: z.enum(['upcoming', 'past']).optional() }).strict(),
     jsonSchema: { type: 'object', properties: { student_id: { type: 'string' }, status: { type: 'string', enum: ['upcoming', 'past'], description: 'Optional session filter.' } }, required: ['student_id'], additionalProperties: false }
   },
